@@ -365,11 +365,11 @@ struct MHAParams {
   std::array<int, MAX_MHA_DIM> q_dim;
   std::array<int, MAX_MHA_DIM> k_dim;
   std::array<int, MAX_MHA_DIM> v_dim;
-  std::array<int, MAX_MHA_DIM> q_stride;
-  std::array<int, MAX_MHA_DIM> k_stride;
-  std::array<int, MAX_MHA_DIM> v_stride;
+  std::array<int64_t, MAX_MHA_DIM> q_stride;
+  std::array<int64_t, MAX_MHA_DIM> k_stride;
+  std::array<int64_t, MAX_MHA_DIM> v_stride;
   std::array<int, MAX_MHA_DIM> bias_dim;
-  std::array<int, MAX_MHA_DIM> bias_stride;
+  std::array<int64_t, MAX_MHA_DIM> bias_stride;
   // Block tables have shape (batch_size, max_pages_per_sequence).
   std::array<int64_t, 2> page_table_dim;
   std::array<int64_t, 2> page_table_stride;
@@ -442,6 +442,35 @@ void checkSDPABiasAlignment(const std::optional<Tensor>& attn_bias) {
       !attn_bias.has_value() ||
           reinterpret_cast<uintptr_t>(attn_bias->const_data_ptr()) % 16 == 0,
       "cuDNN attention requires attn_bias data pointer to be aligned to 16 bytes");
+}
+
+// Canonicalize singleton strides in dense descriptors and cache keys.
+// The backward key preserves raw strides for broadcast Q/K/V because
+// empty_like can infer different gradient layouts from their singleton strides.
+void fixSizeOneDimStrideSDPA(
+    IntArrayRef sizes,
+    auto& strides,
+    bool preserve_broadcast = false) {
+  if (preserve_broadcast) {
+    for (const auto d : c10::irange(sizes.size())) {
+      if (sizes[d] > 1 && strides[d] == 0) {
+        return;
+      }
+    }
+  }
+  int64_t stride = 1;
+  for (int64_t d = static_cast<int64_t>(sizes.size()) - 1; d >= 0; --d) {
+    if (sizes[d] == 1) {
+      strides[d] = stride;
+    }
+    stride *= sizes[d];
+  }
+}
+
+std::vector<int64_t> denseSDPAStrides(const Tensor& tensor) {
+  auto strides = tensor.strides().vec();
+  fixSizeOneDimStrideSDPA(tensor.sizes(), strides);
+  return strides;
 }
 
 // Record an auxiliary tensor layout in the zero-initialized cache key.
@@ -552,6 +581,15 @@ void setMHAParams(
         roundup_query_length(params.q_dim[2], q, k, return_softmaxstats);
     params.k_dim[2] = roundup_power2(params.k_dim[2]);
     params.v_dim[2] = roundup_power2(params.v_dim[2]);
+  } else if (!is_nested) {
+    const bool backward = dO.defined();
+    fixSizeOneDimStrideSDPA(q.sizes(), params.q_stride, backward);
+    fixSizeOneDimStrideSDPA(k.sizes(), params.k_stride, backward);
+    fixSizeOneDimStrideSDPA(v.sizes(), params.v_stride, backward);
+    fixSizeOneDimStrideSDPA(o.sizes(), params.o_stride);
+    if (backward) {
+      fixSizeOneDimStrideSDPA(dO.sizes(), params.do_stride);
+    }
   }
   if (params.is_paged) {
     const auto& table = page_table.value();
@@ -763,24 +801,6 @@ Tensor ragged_offset(
                                             : cum_seqlen.mul(token_stride);
 }
 
-// analogous to the same function in Descriptors.h for cuDNN Convolutions...
-auto fixSizeOneDimStrideSDPA(
-    const IntArrayRef sizes,
-    std::vector<int64_t> strides) {
-  int dims = sizes.size();
-  for (int d = 0; d < dims; d++) {
-    int64_t curr_stride = strides[d];
-    if (sizes[d] == 1 && !curr_stride) {
-      curr_stride = 1;
-      for (int d2 = d + 1; d2 < dims; d2++) {
-        curr_stride *= strides[d2];
-      }
-      strides[d] = curr_stride;
-    }
-  }
-  return strides;
-}
-
 } // namespace
 
 std::unique_ptr<fe::graph::Graph> build_graph(
@@ -973,14 +993,10 @@ std::unique_ptr<fe::graph::Graph> build_graph(
       Stats->set_dim(statssizevec);
     }
   } else {
-    Q_->set_dim(q.sizes().vec())
-        .set_stride(fixSizeOneDimStrideSDPA(q.sizes(), q.strides().vec()));
-    K_->set_dim(k.sizes().vec())
-        .set_stride(fixSizeOneDimStrideSDPA(k.sizes(), k.strides().vec()));
-    V_->set_dim(v.sizes().vec())
-        .set_stride(fixSizeOneDimStrideSDPA(v.sizes(), v.strides().vec()));
-    O_->set_dim(o.sizes().vec())
-        .set_stride(fixSizeOneDimStrideSDPA(o.sizes(), o.strides().vec()));
+    Q_->set_dim(q.sizes().vec()).set_stride(denseSDPAStrides(q));
+    K_->set_dim(k.sizes().vec()).set_stride(denseSDPAStrides(k));
+    V_->set_dim(v.sizes().vec()).set_stride(denseSDPAStrides(v));
+    O_->set_dim(o.sizes().vec()).set_stride(denseSDPAStrides(o));
     if (Stats) {
       Stats->set_dim(softmaxstats.sizes().vec());
     }
@@ -1422,14 +1438,14 @@ std::unique_ptr<fe::graph::Graph> build_graph_backward(
     statssizevec[2] = roundup_query_length(statssizevec[2], q, k, true);
     Stats->set_dim(statssizevec);
   } else {
-    O_->set_dim(o.sizes().vec()).set_stride(o.strides().vec());
-    Q_->set_dim(q.sizes().vec()).set_stride(q.strides().vec());
-    K_->set_dim(k.sizes().vec()).set_stride(k.strides().vec());
-    V_->set_dim(v.sizes().vec()).set_stride(v.strides().vec());
-    Dq->set_dim(dQ.sizes().vec()).set_stride(dQ.strides().vec());
-    Dk->set_dim(dK.sizes().vec()).set_stride(dK.strides().vec());
-    Dv->set_dim(dV.sizes().vec()).set_stride(dV.strides().vec());
-    Do->set_dim(dO.sizes().vec()).set_stride(dO.strides().vec());
+    O_->set_dim(o.sizes().vec()).set_stride(denseSDPAStrides(o));
+    Q_->set_dim(q.sizes().vec()).set_stride(denseSDPAStrides(q));
+    K_->set_dim(k.sizes().vec()).set_stride(denseSDPAStrides(k));
+    V_->set_dim(v.sizes().vec()).set_stride(denseSDPAStrides(v));
+    Dq->set_dim(dQ.sizes().vec()).set_stride(denseSDPAStrides(dQ));
+    Dk->set_dim(dK.sizes().vec()).set_stride(denseSDPAStrides(dK));
+    Dv->set_dim(dV.sizes().vec()).set_stride(denseSDPAStrides(dV));
+    Do->set_dim(dO.sizes().vec()).set_stride(denseSDPAStrides(dO));
     Stats->set_dim(softmaxstats.sizes().vec());
   }
 

@@ -19,6 +19,7 @@ from torch.testing._internal.common_cuda import (
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
+    largeTensorTest,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -178,19 +179,107 @@ class TestCudnnSDPA(TestCase):
                     continue
                 raise AssertionError('Invalid GQA head ratio unexpectedly accepted')
         """)
+        stderr = self.run_dense_cache_test(code, device)
+        self.assertIn("size=0 hits=0 misses=2", stderr)
+
+    def check_dense_cache_support(self, device):
+        if (
+            torch.cuda.get_device_capability(device) == (10, 7)
+            and torch.backends.cudnn.version() < 92500
+        ):
+            self.skipTest("cuDNN SDPA on SM 10.7 requires cuDNN 9.25+")
+
+    def run_dense_cache_test(self, code, device):
         env = _child_env(
             TORCH_CUDNN_SDPA_CACHE_DEBUG="1",
             TORCH_CUDNN_SDPA_AVOID_RECOMPILE="0",
         )
         result = subprocess.run(
-            [sys.executable, "-c", code, device],
+            [sys.executable, "-Walways", "-c", code, device],
             env=env,
             capture_output=True,
             text=True,
             timeout=120,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("size=0 hits=0 misses=2", result.stderr)
+        return result.stderr
+
+    def test_dense_cache_singleton_batch_stride(self, device):
+        self.check_dense_cache_support(device)
+        code = textwrap.dedent("""
+            import sys
+            import torch
+            import torch.nn.functional as F
+            from torch.nn.attention import sdpa_kernel, SDPBackend
+
+            torch.manual_seed(0)
+            packed = torch.randn(1, 128, 3, 4, 64, device=sys.argv[1], dtype=torch.float16)
+            qkv = packed.permute(2, 0, 3, 1, 4).unbind(0)
+            grad = torch.randn_like(qkv[0])
+
+            def run(inputs):
+                inputs = [x.detach().requires_grad_() for x in inputs]
+                out = F.scaled_dot_product_attention(*inputs)
+                dout = torch.empty_like(out).copy_(grad)
+                return (out, *torch.autograd.grad(out, inputs, dout))
+
+            with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+                # The contiguous case also propagates the batch stride to O and dO.
+                for layout in (qkv, [x.contiguous() for x in qkv]):
+                    expected = run(layout)
+                    for stride in (layout[0].stride(0) + 1024, 0):
+                        views = [x.as_strided(x.shape, (stride, *x.stride()[1:])) for x in layout]
+                        torch.testing.assert_close(run(views), expected, atol=0.01, rtol=0.01)
+
+                # With two batches, changing only K's batch stride needs a new plan.
+                k = packed.new_empty((3, 4, 128, 64)).normal_()
+                q, v = k[:2].clone(), k[:2].clone()
+                run((q, k[:2], v))
+                run((q, k[::2], v))
+        """)
+        stderr = self.run_dense_cache_test(code, device)
+        for direction in ("forward", "backward"):
+            self.assertIn(f"hits=2 misses=1 direction={direction} mode=dense", stderr)
+            # Changing the head and sequence strides needs a distinct plan.
+            self.assertIn(f"hits=2 misses=2 direction={direction} mode=dense", stderr)
+            self.assertIn(f"hits=4 misses=2 direction={direction} mode=dense", stderr)
+            self.assertIn(f"hits=4 misses=4 direction={direction} mode=dense", stderr)
+
+    @largeTensorTest("9GB")
+    def test_dense_cache_bias_stride_64bit(self, device):
+        self.check_dense_cache_support(device)
+        q = torch.zeros(1, 2, 128, 64, device=device, dtype=torch.float16)
+        v = torch.zeros_like(q)
+        v[:, :, 64:] = 1
+        # Only the head stride differs from the contiguous mask, by 2**32.
+        head = 128 * 128
+        storage = q.new_zeros((2**32 + 2 * head,))
+        mask = storage.as_strided((1, 2, 128, 128), (2 * head, 2**32 + head, 128, 1))
+        mask[:, 1, :, 64:] = -torch.inf
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            expected = F.scaled_dot_product_attention(q, q, v, mask.contiguous())
+            actual = F.scaled_dot_product_attention(q, q, v, mask)
+        self.assertEqual(actual, expected)
+
+    @parametrize("broadcast", ["key", "value"])
+    def test_dense_cache_broadcast_grad_layout(self, device, broadcast):
+        self.check_dense_cache_support(device)
+        q = torch.randn(1, 4, 128, 64, device=device, dtype=torch.float16)
+        other, grad = torch.randn_like(q), torch.randn_like(q)
+        base = torch.randn_like(q[0, 0], requires_grad=True)
+
+        def backward(view):
+            x = view.expand_as(q)
+            k, v = (x, other) if broadcast == "key" else (other, x)
+            out = F.scaled_dot_product_attention(q, k, v)
+            return torch.autograd.grad(out, base, grad)[0]
+
+        # Both views broadcast over heads. Their batch strides differ, so
+        # empty_like can allocate different head and sequence strides for dK/dV.
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            expected = backward(base[None, None])
+            actual = backward(base[:, None, :].transpose(0, 1).unsqueeze(1))
+        self.assertEqual(actual, expected, atol=0.01, rtol=0.01)
 
 
 instantiate_device_type_tests(TestCudnnSDPA, globals(), only_for="cuda")
